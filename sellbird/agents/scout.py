@@ -446,10 +446,12 @@ class Scout:
 
     async def _search_serper(self, query: str, api_key: str) -> list[tuple[str, str]]:
         """Search via Serper.dev API — most reliable, $5/mo for 2.5k searches."""
+        # Serper free tier returns HTTP 400 for 'site:linkedin.com' pattern.
+        clean_query = re.sub(r"site:linkedin\.com(?:/in)?", "linkedin", query).strip()
         resp = await self._fetch(
             "https://google.serper.dev/search",
             method="POST",
-            json_body={"q": query, "num": min(MAX_RESULTS_PER_QUERY, SERPER_MAX_NUM)},
+            json_body={"q": clean_query, "num": min(MAX_RESULTS_PER_QUERY, SERPER_MAX_NUM)},
             headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
             retries=2,
         )

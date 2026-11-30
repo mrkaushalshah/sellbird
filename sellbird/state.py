@@ -679,6 +679,10 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # ── OpenAI provider support ──
+    """
+    ALTER TABLE usage_log ADD COLUMN openai_calls INTEGER DEFAULT 0;
+    """,
 ]
 
 # The deal on a person (set_deal) and the agent's request log.
@@ -687,8 +691,8 @@ DEAL_TEXT_MAX = 300
 DEAL_NOTES_MAX = 4000
 AGENT_LOG_KEEP = 5000
 
-BRAIN_PROVIDERS = ("claude", "codex")
-_USAGE_LOG_COLUMN = {"claude": "claude_calls", "codex": "codex_calls"}
+BRAIN_PROVIDERS = ("claude", "codex", "openai")
+_USAGE_LOG_COLUMN = {"claude": "claude_calls", "codex": "codex_calls", "openai": "openai_calls"}
 
 # When a company was last profiled: the newer of the explicit check stamp
 # (set on every attempt, reachable or not) and its latest profile observation
@@ -753,7 +757,13 @@ class StateManager:
 
             for target, script in enumerate(MIGRATIONS, start=1):
                 if version < target:
-                    await db.executescript(script)
+                    try:
+                        await db.executescript(script)
+                    except Exception as e:
+                        if "duplicate column name" in str(e).lower():
+                            pass
+                        else:
+                            raise
                     await db.execute(f"PRAGMA user_version = {target}")
                     await db.commit()
 
@@ -3629,11 +3639,12 @@ class StateManager:
             ) as cursor:
                 auto_reply_handoffs = (await cursor.fetchone())[0]
             async with db.execute(
-                "SELECT claude_calls, codex_calls FROM usage_log WHERE date = ?", (today,)
+                "SELECT claude_calls, codex_calls, openai_calls FROM usage_log WHERE date = ?", (today,)
             ) as cursor:
                 usage_row = await cursor.fetchone()
                 usage_today = (usage_row[0] or 0) if usage_row else 0
                 codex_today = (usage_row[1] or 0) if usage_row else 0
+                openai_today = (usage_row[2] or 0) if usage_row else 0
 
         return {
             "prospects": prospect_counts,
@@ -3651,7 +3662,7 @@ class StateManager:
             "open_conversations": open_conversations,
             "auto_reply_handoffs": auto_reply_handoffs,
             "usage_today": usage_today,  # Claude calls (kept for compatibility)
-            "usage_today_by_provider": {"claude": usage_today, "codex": codex_today},
+            "usage_today_by_provider": {"claude": usage_today, "codex": codex_today, "openai": openai_today},
             # Companies discovered but not yet read. The heartbeat profiles
             # these every cycle — it is free, so it never competes with the
             # Claude budget the rest of the loop is rationing.

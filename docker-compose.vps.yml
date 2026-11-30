@@ -1,0 +1,25 @@
+services:
+  sellbird:
+    build:
+      context: .
+      dockerfile: Dockerfile.vps
+      args:
+        SELLBIRD_UID: ${SELLBIRD_UID:-1000}
+        SELLBIRD_GID: ${SELLBIRD_GID:-1000}
+    container_name: sellbird
+    # Keeps the dashboard bound to 127.0.0.1:5555 so host Nginx can proxy it.
+    network_mode: host
+    command: ["dashboard"]
+    volumes:
+      - type: bind
+        source: .
+        target: /app
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

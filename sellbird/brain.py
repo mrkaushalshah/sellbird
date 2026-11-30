@@ -10,9 +10,12 @@ other one.
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
+
+import httpx
 
 from sellbird.state import StateManager
 
@@ -40,7 +43,7 @@ _NON_RETRYABLE_PATTERNS = (
 )
 
 
-PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex"}
+PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex", "openai": "OpenAI"}
 
 # Settings key holding the brain's last health transition, for `sellbird
 # status` and the dashboard: {"provider", "status": "ok"|"paused", "reason",
@@ -130,6 +133,8 @@ class Brain:
                 model=self.model, reasoning_effort=self.config.reasoning_effort
             )
             self.quota = CodexQuotaClient(self.codex)
+        elif self.provider == "openai":
+            self.quota = None
         else:
             # Lazy import avoids a cycle (quota -> usage -> state).
             from sellbird.integrations.quota import QuotaClient
@@ -152,20 +157,18 @@ class Brain:
             return f"{self.provider_label} usage limit reached for this plan"
         return ""
 
-    async def preflight(self) -> str:
-        """Can this Brain be used right now? Returns "" or the reason not.
+    async def _openai_preflight(self) -> str:
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            return "Missing OPENAI_API_KEY in environment or .env"
+        if self.unavailable:
+            return self.unavailable
+        return ""
 
-        Codex only (Claude keeps its existing behaviour): runs the adapter's
-        full pre-prompt check (CodexClient.preflight): CLI version, route and
-        lockdown attested with no login in the runtime, the native login read
-        only (expiry, renewal), then with the access-only copy the configured
-        model against the catalog, the ChatGPT account, and a started
-        tool-less thread. No turn, so no inference; nothing is written to the
-        native login. While paused, the check is repeated only when the login
-        file or the Codex executable changes, or every
-        PROVIDER_RECHECK_SECONDS, so a persistent problem doesn't start
-        runtimes every heartbeat.
-        """
+    async def preflight(self) -> str:
+        """Can this Brain be used right now? Returns "" or the reason not."""
+        if self.provider == "openai":
+            return await self._openai_preflight()
         if self.provider != "codex":
             return await self._claude_preflight()
         from sellbird.codex import CodexError
@@ -298,6 +301,11 @@ class Brain:
             return await self._think_codex(
                 prompt, session_id=session_id, timeout=timeout,
                 max_retries=max_retries, agent=agent, task=task,
+            )
+        if self.provider == "openai":
+            return await self._think_openai(
+                prompt, session_id=session_id, expect_json=expect_json,
+                timeout=timeout, max_retries=max_retries, agent=agent, task=task,
             )
 
         from sellbird import claude_runtime
@@ -531,6 +539,120 @@ class Brain:
             **result.usage,
         )
 
+    async def _think_openai(
+        self,
+        prompt: str,
+        session_id: str | None = None,
+        expect_json: bool = False,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        agent: str = "",
+        task: str = "",
+    ) -> str:
+        """Call OpenAI Chat Completions API with retries, timeout, and usage tracking."""
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            logger.error("OpenAI API key is missing. Set OPENAI_API_KEY in .env.")
+            await self._mark_unavailable("Missing OPENAI_API_KEY in .env")
+            return ""
+
+        model = self.model or "gpt-4o-mini"
+        url = "https://api.openai.com/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.7,
+        }
+        if expect_json:
+            payload["response_format"] = {"type": "json_object"}
+
+        logger.debug(f"Brain call via OpenAI (label={session_id}, model={model}): {prompt[:100]}...")
+
+        last_error = ""
+        for attempt in range(max_retries + 1):
+            if attempt > 0:
+                delay = RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                logger.info(f"Retrying OpenAI call in {delay:.0f}s (attempt {attempt + 1}/{max_retries + 1})...")
+                await asyncio.sleep(delay)
+
+            start_t = time.monotonic()
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+                duration_ms = int((time.monotonic() - start_t) * 1000)
+
+                if resp.status_code == 200:
+                    data = resp.json()
+                    choices = data.get("choices", [])
+                    if not choices:
+                        last_error = "OpenAI returned empty choices"
+                        continue
+                    text = choices[0].get("message", {}).get("content", "") or ""
+                    usage = data.get("usage", {})
+                    prompt_tokens = int(usage.get("prompt_tokens", 0))
+                    completion_tokens = int(usage.get("completion_tokens", 0))
+
+                    try:
+                        await self.state.increment_usage(provider="openai")
+                    except Exception as e:
+                        logger.warning(f"Failed to record usage counter: {e}")
+
+                    try:
+                        if "mini" in model:
+                            cost_usd = (prompt_tokens * 0.15 + completion_tokens * 0.60) / 1_000_000
+                        else:
+                            cost_usd = (prompt_tokens * 2.50 + completion_tokens * 10.00) / 1_000_000
+
+                        await self.state.record_usage_event(
+                            agent=agent,
+                            task=task or (session_id or ""),
+                            session_id=data.get("id", session_id or ""),
+                            model=model,
+                            duration_ms=duration_ms,
+                            num_turns=1,
+                            source="openai_api",
+                            provider="openai",
+                            input_tokens=prompt_tokens,
+                            output_tokens=completion_tokens,
+                            cost_usd=cost_usd,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to record usage event: {e}")
+
+                    if self.unavailable:
+                        await self._mark_available()
+                    return text
+
+                elif resp.status_code == 401:
+                    logger.error("OpenAI authentication failed: invalid API key.")
+                    await self._mark_unavailable("Invalid OPENAI_API_KEY")
+                    return ""
+                elif resp.status_code == 429:
+                    error_msg = resp.text[:200]
+                    logger.warning(f"OpenAI rate limit: {error_msg}")
+                    last_error = "Rate limit (429)"
+                    continue
+                else:
+                    error_msg = resp.text[:200]
+                    logger.error(f"OpenAI error {resp.status_code}: {error_msg}")
+                    last_error = f"HTTP {resp.status_code}: {error_msg}"
+                    continue
+            except httpx.TimeoutException:
+                last_error = "OpenAI request timed out"
+                logger.warning(last_error)
+                continue
+            except Exception as e:
+                last_error = str(e)
+                logger.error(f"OpenAI request failed: {e}")
+                continue
+
+        logger.error(f"OpenAI call failed after {max_retries + 1} attempts. Last error: {last_error}")
+        return ""
+
     @staticmethod
     def _parse_result_payload(raw: str) -> tuple[str, dict | None]:
         """Split CLI JSON output into (response_text, result_payload).
@@ -678,7 +800,7 @@ class Brain:
             # not be mistaken for room to spend.
             logger.info(f"{self.paused_reason}; waiting for it to reset.")
             return False
-        if max_percent is not None:
+        if max_percent is not None and self.quota:
             try:
                 windows = await self.quota.get_utilization()
             except Exception as e:
