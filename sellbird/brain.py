@@ -158,7 +158,8 @@ class Brain:
         return ""
 
     async def _openai_preflight(self) -> str:
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        from sellbird.config import load_env
+        api_key = os.getenv("OPENAI_API_KEY", "").strip() or load_env().openai_api_key
         if not api_key:
             return "Missing OPENAI_API_KEY in environment or .env"
         if self.unavailable:
@@ -550,7 +551,8 @@ class Brain:
         task: str = "",
     ) -> str:
         """Call OpenAI Chat Completions API with retries, timeout, and usage tracking."""
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        from sellbird.config import load_env
+        api_key = os.getenv("OPENAI_API_KEY", "").strip() or load_env().openai_api_key
         if not api_key:
             logger.error("OpenAI API key is missing. Set OPENAI_API_KEY in .env.")
             await self._mark_unavailable("Missing OPENAI_API_KEY in .env")
