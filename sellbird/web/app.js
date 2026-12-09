@@ -2310,7 +2310,13 @@ function renderDraft(it) {
         fixedSubject + ' oninput="deskKeep()">' +
       '<textarea id="desk-body" class="desk-edit-body" aria-label="Email" rows="10" oninput="deskKeep()">' + escHtml(unsaved.body) + '</textarea>'
     : '<div><div class="subject">' + escHtml(it.subject || '(no subject)') + '</div>' +
-      '<div class="body">' + escHtml(it.body) + '</div></div>';
+      (it.body_html
+        ? '<iframe class="desk-html-preview" sandbox="allow-same-origin" ' +
+            'style="width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;min-height:240px;margin-top:8px;" ' +
+            'srcdoc="' + escHtml(it.body_html) + '" ' +
+            'onload="try{this.style.height=(this.contentDocument.body.scrollHeight+24)+\'px\'}catch(e){}"></iframe>'
+        : '<div class="body">' + escHtml(it.body) + '</div>') +
+      '</div>';
   const acts = editing
     ? '<button class="btn btn-primary btn-sm" onclick="deskSave(' + jsq(it.id) + ')">Save</button>' +
       '<button class="btn btn-sm" onclick="deskEdit(null)">Cancel</button>'
@@ -2334,7 +2340,7 @@ function renderDraft(it) {
       (held ? '<div class="banner wait">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
-      draft + (added ? '<div class="desk-footer" title="Added when it sends">' + escHtml(added) + '</div>' : '') +
+      draft + (!it.body_html && added ? '<div class="desk-footer" title="Added when it sends">' + escHtml(added) + '</div>' : '') +
       '<div class="draft-acts">' + acts + '</div>' +
     '</div></div></div></div></div>';
 }

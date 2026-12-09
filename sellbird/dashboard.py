@@ -2747,8 +2747,32 @@ async def _with_context(items: list[dict]) -> list[dict]:
         for (company_id, label), (_, values) in latest.items():
             signals.setdefault(company_id, {})[label] = ", ".join(v for v in values if v)
 
+    persona = None
+    opt_line = ""
+    postal_addr = ""
+    try:
+        from sellbird.config import load_config
+        from sellbird.email_formatter import format_email_html
+        cfg = load_config(str(_resolve_config_file()))
+        persona = getattr(cfg, "persona", None)
+        compliance = getattr(cfg, "compliance", None)
+        opt_line = getattr(compliance, "opt_out_line", "") or ""
+        postal_addr = getattr(compliance, "postal_address", "") or ""
+    except Exception:
+        format_email_html = None
+
     for item in items:
         p = people.get(item.get("prospect_id")) or {}
+        if format_email_html is not None and item.get("body"):
+            try:
+                item["body_html"] = format_email_html(
+                    item["body"],
+                    persona=persona,
+                    opt_out_line=opt_line,
+                    postal_address=postal_addr,
+                )
+            except Exception:
+                pass
         item["context"] = {
             "campaign": campaigns.get(item.get("campaign_id"), ""),
             "company": p.get("company_name", ""),
