@@ -257,7 +257,17 @@ class GmailProvider(MailProvider):
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
-        set_body(msg, body, sig)
+        if sig is None:
+            from sellbird.email_formatter import prepare_email_message
+            compliance = getattr(self.config, "compliance", None)
+            opt_line = getattr(compliance, "opt_out_line", "") or ""
+            postal_addr = getattr(compliance, "postal_address", "") or ""
+            prepare_email_message(
+                msg, body, persona=getattr(self.config, "persona", None),
+                opt_out_line=opt_line, postal_address=postal_addr,
+            )
+        else:
+            set_body(msg, body, sig)
 
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
         payload: dict = {"raw": raw}
